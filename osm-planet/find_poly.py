@@ -8,24 +8,30 @@ Usage:
   find_poly.py "https://www.openstreetmap.org/way/12345"
   find_poly.py "https://www.openstreetmap.org/relation/12345"
   find_poly.py "https://www.openstreetmap.org/#map=15/55.7558/37.6173"
+  find_poly.py "https://osmand.net/map?pin=51.39245,16.15461#16/51.39245/16.15461"
+  find_poly.py "https://test.osmand.net/map/configure/#2/59.9/-46.1"
   find_poly.py --osm node/12345
+
+Each containing polygon is printed with its OsmAnd map name (from OsmAnd-resources
+countries-info/regions.xml) if the polygon has a downloadable map.
 """
 
 import argparse
-import json
-import math
 import re
 import sys
 import time
-import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 POLY_ROOT = Path.home() / "git" / "OsmAnd-misc" / "osm-planet" / "polygons"
-OVERPASS = "https://maps.mail.ru/osm/tools/overpass/api/interpreter"
+REGIONS_XML = Path.home() / "git" / "OsmAnd-resources" / "countries-info" / "regions.xml"
+OSM_API = "https://api.openstreetmap.org/api/0.6"
 
 OSM_URL_RE = re.compile(r"openstreetmap\.org/(node|way|relation)/(\d+)", re.I)
 MAP_URL_RE = re.compile(r"#map=\d+(?:\.\d+)?/(-?\d+(?:\.\d+)?)/(-?\d+(?:\.\d+)?)")
+FRAGMENT_RE = re.compile(r"#(\d+(?:\.\d+)?)/(-?\d+(?:\.\d+)?)/(-?\d+(?:\.\d+)?)")
+PIN_RE = re.compile(r"[?&]pin=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)")
 COORD_RE = re.compile(
     r"^\s*(-?\d+(?:\.\d+)?)[\s,;]+(-?\d+(?:\.\d+)?)\s*$")
 
@@ -114,37 +120,53 @@ def parse_osm_ref(text):
 
 
 def resolve_osm(osm_type, osm_id):
-    q = f"[out:json];{osm_type}({osm_id});out center;"
-    data = urllib.parse.urlencode({"data": q}).encode()
-    j = None
+    """Resolve an OSM object to coordinates via the OSM API.
+
+    node -> its own coordinates; way/relation -> centroid of the member nodes
+    (fetched with /full)."""
+    url = f"{OSM_API}/{osm_type}/{osm_id}" + ("/full" if osm_type != "node" else "")
+    root = None
     for attempt in range(1, 6):
-        req = urllib.request.Request(OVERPASS, data=data, method="POST")
+        req = urllib.request.Request(url, headers={"User-Agent": "find_poly/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=90) as resp:
-                j = json.load(resp)
+                root = ET.parse(resp).getroot()
             break
+        except urllib.error.HTTPError as e:
+            if e.code == 404 or e.code == 410:
+                sys.exit(f"Object {osm_type}/{osm_id} not found in OSM API"
+                         + (" (deleted)" if e.code == 410 else ""))
+            print(f"OSM API error {e.code} (attempt {attempt}/5)", file=sys.stderr)
+            time.sleep(5 * attempt)
         except Exception as e:
-            print(f"Overpass API unavailable (attempt {attempt}/5): {e}",
-                  file=sys.stderr)
-            time.sleep(10 * attempt)
-    if j is None:
-        sys.exit("Overpass API is not responding, try again later")
-    els = j.get("elements", [])
-    if not els:
-        sys.exit(f"Object {osm_type}/{osm_id} not found in Overpass API")
-    el = els[0]
-    if "lat" in el:
-        return el["lat"], el["lon"]
-    c = el.get("center")
-    if c:
-        return c["lat"], c["lon"]
-    sys.exit(f"Object {osm_type}/{osm_id} has no coordinates/center")
+            print(f"OSM API unavailable (attempt {attempt}/5): {e}", file=sys.stderr)
+            time.sleep(5 * attempt)
+    if root is None:
+        sys.exit("OSM API is not responding, try again later")
+    if osm_type == "node":
+        node = root.find("node")
+        if node is None:
+            sys.exit(f"Object {osm_type}/{osm_id} not found in OSM API")
+        return float(node.get("lat")), float(node.get("lon"))
+    nodes = root.findall("node")
+    if not nodes:
+        sys.exit(f"Object {osm_type}/{osm_id} not found in OSM API or has no nodes")
+    lats = [float(n.get("lat")) for n in nodes]
+    lons = [float(n.get("lon")) for n in nodes]
+    return sum(lats) / len(lats), sum(lons) / len(lons)
 
 
 def parse_coords(text):
     m = MAP_URL_RE.search(text)
     if m:
         return float(m.group(1)), float(m.group(2))
+    m = PIN_RE.search(text)
+    if m:
+        return float(m.group(1)), float(m.group(2))
+    m = FRAGMENT_RE.search(text)
+    if m:
+        # #zoom/lat/lon, e.g. https://test.osmand.net/map/configure/#2/59.9/-46.1
+        return float(m.group(2)), float(m.group(3))
     m = COORD_RE.match(text)
     if m:
         lat, lon = float(m.group(1)), float(m.group(2))
@@ -162,12 +184,82 @@ def resolve_input(arg, osm_arg):
         return resolve_osm(m.group(1).lower(), m.group(2))
     coords = parse_coords(arg)
     if coords:
-        # coordinates embedded in the link take precedence over an Overpass lookup
+        # coordinates embedded in the link take precedence over an OSM API lookup
         return coords
     ref = parse_osm_ref(arg)
     if ref:
         return resolve_osm(*ref)
     sys.exit(f"Could not parse input: {arg}")
+
+
+# ---------- OsmAnd map names ----------
+
+def build_region_names():
+    """-> {relative poly path -> [OsmAnd map name, ...]}.
+
+    Parses OsmAnd-resources countries-info/regions.xml and mirrors the naming of
+    CountryOcbfGeneration (OsmAnd-tools): download_name = prefix + "_" + name + "_"
+    + suffix, where download_prefix/download_suffix inherit from the closest
+    ancestor (inner_download_prefix/suffix, "$name" = the region's own name).
+    Only regions with a map file are taken (map=yes, or map unset and type absent
+    or "map"); the boundary attr (default: region name) links the region to a
+    .poly file."""
+    poly_keys = {}
+    for poly in sorted(POLY_ROOT.rglob("*.poly")):
+        rel = str(poly.relative_to(POLY_ROOT).with_suffix(""))
+        if poly.stem not in poly_keys:
+            poly_keys[poly.stem] = rel
+        else:  # duplicate stem: bare name no longer resolves (scanPolygons rule)
+            poly_keys.pop(poly.stem, None)
+        poly_keys[f"{poly.parent.name}/{poly.stem}"] = rel
+
+    def substitute(value, name):
+        return name if value == "$name" else value
+
+    def has_map(elem):
+        # join_map_files="yes" regions are assembled by the app from their
+        # subregions and have no single downloadable map file.
+        if elem.get("join_map_files", "").lower() in ("yes", "true"):
+            return False
+        value = elem.get("map")
+        if value is not None:
+            return value.lower() in ("yes", "true")
+        region_type = elem.get("type")
+        return region_type is None or region_type == "map"
+
+    names = {}
+
+    def walk(elem, parent_prefix, parent_suffix):
+        name = elem.get("name")
+        prefix = substitute(elem.get("download_prefix"), name)
+        if prefix is None:
+            prefix = parent_prefix
+        suffix = substitute(elem.get("download_suffix"), name)
+        if suffix is None:
+            suffix = parent_suffix
+        inner_prefix = substitute(elem.get("inner_download_prefix"), name)
+        if inner_prefix is None:
+            inner_prefix = prefix
+        inner_suffix = substitute(elem.get("inner_download_suffix"), name)
+        if inner_suffix is None:
+            inner_suffix = suffix
+        if has_map(elem):
+            boundary = elem.get("boundary", name)
+            rel = poly_keys.get(boundary) if boundary != "no" else None
+            if rel:
+                download = f"{prefix}_{name}" if prefix else name
+                if suffix:
+                    download += f"_{suffix}"
+                names.setdefault(rel, []).append(download[:1].upper() + download[1:])
+        for child in elem:
+            if child.tag == "region":
+                walk(child, inner_prefix, inner_suffix)
+
+    root = ET.parse(REGIONS_XML).getroot()
+    for region in root:
+        if region.tag == "region":
+            walk(region, "", "")
+    return names
 
 
 # ---------- main ----------
@@ -202,8 +294,16 @@ def main():
     if not found:
         print("Point is not inside any polygon")
         return
+    try:
+        region_names = build_region_names()
+    except (OSError, ET.ParseError) as e:
+        print(f"{REGIONS_XML.name} not read ({e}); OsmAnd map names not shown",
+              file=sys.stderr)
+        region_names = {}
+    width = max(len(rel) for _, _, rel in found)
     for _, _, rel in sorted(found):
-        print(rel)
+        names = ", ".join(region_names.get(rel, ()))
+        print(f"{rel:<{width}}  {names}" if names else rel)
 
 
 if __name__ == "__main__":
